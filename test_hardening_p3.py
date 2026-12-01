@@ -138,7 +138,9 @@ from pydantic import TypeAdapter
 _ADAPTERS = {
     name: TypeAdapter(getattr(server, name))
     for name in ("FolderInfo", "EmailSummary", "EmailFull", "SendResult",
-                 "DownloadResult", "MoveResult", "DeleteResult")
+                 "DownloadResult", "MoveResult", "DeleteResult",
+                 "PartInfo", "InspectResult", "FetchPartResult",
+                 "FolderStatusResult")
 }
 
 
@@ -146,7 +148,8 @@ class TestOutputSchemaConformance:
     def test_all_tools_are_resilience_wrapped(self):
         # regression: the scripted patch left read/move/delete unwrapped
         for tool in ("list_folders", "search_emails", "read_email",
-                     "download_attachment", "send_email", "move_email", "delete_email"):
+                     "download_attachment", "send_email", "move_email", "delete_email",
+                     "inspect_email", "fetch_part", "get_folder_status", "get_unread_summary"):
             assert hasattr(getattr(server, tool), "__wrapped__"), f"{tool} misses resilience"
 
     def test_delete_email_all_return_paths_match_schema(self, monkeypatch):
