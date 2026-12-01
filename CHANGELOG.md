@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.0.3] - 2026-12-01
+
+### Fixed
+- `inspect_email` returned an empty `parts` list on live mailboxes: Yandex returns the BODYSTRUCTURE inline in the same envelope line as the header literal, and the header-literal branch took precedence over inline extraction. The inline bodystructure is now extracted unconditionally before the branch, and a test covering the live envelope layout was added. Verified live (INBOX 16565): `[text/plain 10054, text/html 31772]`.
+
 ## [0.0.2] - 2026-12-01
 
 ### Changed

@@ -28,7 +28,7 @@ from dotenv import load_dotenv
 from mcp.server.mcpserver import MCPServer
 from imapclient import imap_utf7
 
-VERSION = "0.0.2"
+VERSION = "0.0.3"
 
 # Structured-output annotations (mcp >= 1.10 emits a single compact
 # structuredContent JSON per call instead of one text block per list item).
