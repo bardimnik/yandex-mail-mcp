@@ -80,6 +80,19 @@ UnreadSummaryResult = TypedDict("UnreadSummaryResult", {
     "_summary": dict,
 }, total=False)
 
+BulkFlagsResult = TypedDict("BulkFlagsResult", {
+    "status": str, "folder": str, "count": int,
+    "added": list, "removed": list,
+})
+BulkMoveResult = TypedDict("BulkMoveResult", {
+    "status": str, "from_folder": str, "to_folder": str,
+    "count": int, "method": str,
+})
+BulkDeleteResult = TypedDict("BulkDeleteResult", {
+    "status": str, "folder": str, "count": int,
+    "trash_folder": Optional[str], "method": Optional[str],
+})
+
 # Load environment variables from script's directory
 SCRIPT_DIR = Path(__file__).parent.resolve()
 load_dotenv(SCRIPT_DIR / ".env")
@@ -947,6 +960,322 @@ def get_unread_summary() -> UnreadSummaryResult:
         "folders_scanned": scanned,
     }
     return result
+
+
+
+# --- Bulk operations ----------------------------------------------------------
+
+_BULK_UID_CHUNK = 500
+
+
+def _normalize_uid_list(email_ids: list[str]) -> list[str]:
+    """Validate a list of UIDs and return them as a normalized list of strings.
+
+    Per RFC 3501 §2.3.1.1, UIDs are non-zero 32-bit unsigned integers.
+    """
+    if not email_ids:
+        raise ValueError("email_ids list is empty")
+    out: list[str] = []
+    for u in email_ids:
+        s = str(u).strip()
+        if not s.isdigit() or int(s) == 0:
+            raise ValueError(
+                f"Invalid UID (must be a positive integer, got {u!r})"
+            )
+        out.append(s)
+    return out
+
+
+def _chunk(seq: list[str], n: int):
+    """Yield successive n-sized chunks from seq."""
+    for i in range(0, len(seq), n):
+        yield seq[i : i + n]
+
+
+def _expunge_chunk(conn, chunk: list[str], supports_uidplus: bool) -> bool:
+    """
+    Expunge a chunk of UIDs after they have been flagged \\Deleted.
+
+    Returns True when the chunk was actually removed, False when the
+    folder-wide EXPUNGE was skipped because OTHER messages are also pending
+    deletion (they would be swept as a side effect).
+    """
+    if supports_uidplus:
+        for u in chunk:
+            conn.uid("EXPUNGE", u)
+        return True
+    status, deleted = conn.uid("SEARCH", "DELETED")
+    flagged = deleted[0].split() if status == "OK" and deleted and deleted[0] else []
+    chunk_set = set(u.encode() for u in chunk)
+    if set(flagged) == chunk_set:
+        conn.expunge()
+        return True
+    return False
+
+
+@mcp.tool()
+@tool_with_resilience
+def bulk_set_flags(
+    folder: str,
+    email_ids: list[str],
+    add: Optional[list[str]] = None,
+    remove: Optional[list[str]] = None,
+) -> BulkFlagsResult:
+    """
+    Set or clear IMAP flags on multiple messages in a single operation.
+
+    More efficient than looping set_flags: one UID STORE per chunk of ~500
+    UIDs, not one per message. Validates every flag: rejects flags with
+    whitespace, parens, etc.
+
+    Args:
+        folder: Folder containing the messages
+        email_ids: List of UIDs to update
+        add: Flags to add (e.g. ["\\Seen"])
+        remove: Flags to remove
+
+    Returns count of UIDs touched per add/remove operation.
+    """
+    if not add and not remove:
+        raise ValueError("At least one of add/remove must be non-empty")
+
+    _bad_flag_chars = set(' \t\r\n"\\()[]{}%*')
+    for flag in list(add or []) + list(remove or []):
+        if not flag or not isinstance(flag, str):
+            raise ValueError(f"Invalid flag: {flag!r}")
+        body = flag[1:] if flag.startswith("\\") else flag
+        if not body or any(c in _bad_flag_chars for c in body):
+            raise ValueError(
+                f"Invalid flag {flag!r}: contains reserved IMAP characters"
+            )
+
+    _require_uid_list_and_folder(folder, email_ids)
+
+    uids = _normalize_uid_list(email_ids)
+
+    with imap_connection() as conn:
+        status, _ = conn.select(folder)
+        if status != "OK":
+            raise Exception(f"Failed to select folder: {folder}")
+
+        for chunk in _chunk(uids, _BULK_UID_CHUNK):
+            uid_set = ",".join(chunk)
+            if add:
+                flag_list = " ".join(add)
+                status, _ = conn.uid("STORE", uid_set, "+FLAGS", f"({flag_list})")
+                if status != "OK":
+                    raise Exception(
+                        f"bulk_set_flags: failed to add flags {flag_list}"
+                    )
+            if remove:
+                flag_list = " ".join(remove)
+                status, _ = conn.uid("STORE", uid_set, "-FLAGS", f"({flag_list})")
+                if status != "OK":
+                    raise Exception(
+                        f"bulk_set_flags: failed to remove flags {flag_list}"
+                    )
+
+    return {
+        "status": "ok",
+        "folder": folder,
+        "count": len(uids),
+        "added": list(add or []),
+        "removed": list(remove or []),
+    }
+
+
+def _require_uid_list_and_folder(folder: str, email_ids: list[str]) -> None:
+    """Validate folder name and the uid list up front (fail fast)."""
+    _validate_mailbox_name(folder, "folder")
+    if not email_ids:
+        raise ValueError("email_ids list is empty")
+
+
+@mcp.tool()
+@tool_with_resilience
+def bulk_mark_read(folder: str, email_ids: list[str]) -> BulkFlagsResult:
+    """Mark multiple emails as read (adds \\Seen)."""
+    return bulk_set_flags(folder, email_ids, add=["\\Seen"])
+
+
+@mcp.tool()
+@tool_with_resilience
+def bulk_mark_unread(folder: str, email_ids: list[str]) -> BulkFlagsResult:
+    """Mark multiple emails as unread (removes \\Seen)."""
+    return bulk_set_flags(folder, email_ids, remove=["\\Seen"])
+
+
+@mcp.tool()
+@tool_with_resilience
+def bulk_mark_flagged(
+    folder: str, email_ids: list[str], flagged: bool = True
+) -> BulkFlagsResult:
+    """Star or unstar multiple emails via the \\Flagged flag."""
+    if flagged:
+        return bulk_set_flags(folder, email_ids, add=["\\Flagged"])
+    return bulk_set_flags(folder, email_ids, remove=["\\Flagged"])
+
+
+@mcp.tool()
+@tool_with_resilience
+def bulk_move(
+    folder: str, email_ids: list[str], destination: str
+) -> BulkMoveResult:
+    """
+    Move multiple messages to another folder in a single IMAP session.
+
+    Uses atomic UID MOVE (RFC 6851) when the server advertises it, falls
+    back to COPY + STORE + scoped EXPUNGE per chunk otherwise. A chunk is
+    only expunged when no OTHER messages are pending deletion (folder-wide
+    EXPUNGE would sweep them as a side effect).
+
+    Args:
+        folder: Source folder containing the messages
+        email_ids: List of UIDs to move
+        destination: Destination folder name
+    """
+    _validate_mailbox_name(folder, "folder")
+    _validate_mailbox_name(destination, "destination")
+    uids = _normalize_uid_list(email_ids)
+
+    with imap_connection() as conn:
+        status, _ = conn.select(folder)
+        if status != "OK":
+            raise Exception(f"Failed to select folder: {folder}")
+
+        supports_uidplus = _supports(conn, "UIDPLUS")
+        use_move = _supports(conn, "MOVE")
+        method = "MOVE" if use_move else "COPY+STORE+EXPUNGE"
+        expunged = True
+
+        for chunk in _chunk(uids, _BULK_UID_CHUNK):
+            uid_set = ",".join(chunk)
+            if use_move:
+                status, _ = conn.uid("MOVE", uid_set, destination)
+                if status == "OK":
+                    continue
+                logger.warning(
+                    "bulk_move: UID MOVE returned %s, falling back", status
+                )
+                use_move = False
+                method = "COPY+STORE+EXPUNGE"
+
+            # Fallback: COPY + flag + scoped expunge
+            status, _ = conn.uid("COPY", uid_set, destination)
+            if status != "OK":
+                raise Exception(f"bulk_move: failed to copy chunk to {destination}")
+            status, _ = conn.uid("STORE", uid_set, "+FLAGS", "(\\Deleted)")
+            if status != "OK":
+                raise Exception("bulk_move: failed to mark original as deleted")
+            if not _expunge_chunk(conn, chunk, supports_uidplus):
+                expunged = False
+
+        status_str = "moved" if expunged else "moved_copy_created_flag_not_expunged"
+
+    return {
+        "status": status_str,
+        "from_folder": folder,
+        "to_folder": destination,
+        "count": len(uids),
+        "method": method,
+    }
+
+
+@mcp.tool()
+@tool_with_resilience
+def bulk_delete(
+    folder: str, email_ids: list[str], permanent: bool = False
+) -> BulkDeleteResult:
+    """
+    Delete multiple messages at once.
+
+    If permanent=False (default), moves to Trash (discovered via the
+    RFC6154 \\Trash special-use attribute, so it works on any account
+    locale). If permanent=True, or the messages are already in Trash,
+    marks +FLAGS \\Deleted and EXPUNGEs immediately.
+
+    Failing to locate the Trash folder raises rather than escalating to
+    permanent deletion (same fail-safe rule as single-email delete_email).
+
+    Args:
+        folder: Folder containing the messages
+        email_ids: List of UIDs to delete
+        permanent: Delete forever (no Trash). Default False.
+    """
+    _validate_mailbox_name(folder, "folder")
+    uids = _normalize_uid_list(email_ids)
+
+    with imap_connection() as conn:
+        trash_folder = _find_folder_by_flag(conn, "\\Trash")
+        if trash_folder is None and not permanent:
+            # Fail safely: leave messages in place rather than risk permanent
+            # deletion when the trash folder cannot be identified.
+            raise Exception("Trash folder not found (no \\Trash attribute); messages left in place")
+
+        status, _ = conn.select(folder)
+        if status != "OK":
+            raise Exception(f"Failed to select folder: {folder}")
+
+        folder_key = decode_folder_name(folder).strip().casefold()
+        trash_key = decode_folder_name(trash_folder).strip().casefold() if trash_folder else ""
+        force_permanent = permanent or (trash_folder is not None and folder_key == trash_key)
+
+        supports_uidplus = _supports(conn, "UIDPLUS")
+
+        if force_permanent:
+            all_expunged = True
+            for chunk in _chunk(uids, _BULK_UID_CHUNK):
+                uid_set = ",".join(chunk)
+                status, _ = conn.uid("STORE", uid_set, "+FLAGS", "(\\Deleted)")
+                if status != "OK":
+                    raise Exception("bulk_delete: failed to mark as deleted")
+                if not _expunge_chunk(conn, chunk, supports_uidplus):
+                    # Another message pending deletion — do not sweep it.
+                    # Leave our flags set; report the partial state.
+                    all_expunged = False
+            return {
+                "status": "deleted_permanently" if all_expunged else "deleted_flag_not_expunged",
+                "folder": folder,
+                "count": len(uids),
+                "trash_folder": None,
+                "method": "COPY+STORE+EXPUNGE",
+            }
+
+        # Move to Trash (MOVE if supported, COPY+flag+scoped expunge otherwise)
+        use_move = _supports(conn, "MOVE")
+        method = "MOVE" if use_move else "COPY+STORE+EXPUNGE"
+        expunged = True
+
+        for chunk in _chunk(uids, _BULK_UID_CHUNK):
+            uid_set = ",".join(chunk)
+            if use_move:
+                status, _ = conn.uid("MOVE", uid_set, trash_folder)
+                if status == "OK":
+                    continue
+                logger.warning(
+                    "bulk_delete: UID MOVE returned %s, falling back", status
+                )
+                use_move = False
+                method = "COPY+STORE+EXPUNGE"
+
+            status, _ = conn.uid("COPY", uid_set, trash_folder)
+            if status != "OK":
+                raise Exception("bulk_delete: failed to copy to trash")
+            status, _ = conn.uid("STORE", uid_set, "+FLAGS", "(\\Deleted)")
+            if status != "OK":
+                raise Exception("bulk_delete: failed to mark original as deleted")
+            if not _expunge_chunk(conn, chunk, supports_uidplus):
+                expunged = False
+
+        status_str = "moved_to_trash" if expunged else "moved_to_trash_flag_not_expunged"
+
+    return {
+        "status": status_str,
+        "folder": folder,
+        "trash_folder": decode_folder_name(trash_folder) if trash_folder else None,
+        "count": len(uids),
+        "method": method,
+    }
 
 
 @mcp.tool()
