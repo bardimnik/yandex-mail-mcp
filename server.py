@@ -698,6 +698,15 @@ def inspect_email(folder: str, email_id: str) -> InspectResult:
             env_str = envelope.decode("utf-8", errors="replace")
             _extract_size(env_str)
 
+            # Inline BODYSTRUCTURE inside this envelope line. Yandex returns
+            # it inline in the SAME envelope as the header literal — e.g.
+            # "7 (UID 1 ... BODYSTRUCTURE (...) BODY[HEADER.FIELDS (...)] {N}".
+            # The literal-payload test stubs do not cover this layout, which
+            # is why the parts list came back empty on live mailboxes.
+            inline = _extract_inline_bodystructure(envelope)
+            if inline and not bodystructure_raw:
+                bodystructure_raw = inline
+
             env_upper = env_str.upper()
             is_header_literal = (
                 "BODY[HEADER" in env_upper or "BODY.PEEK[HEADER" in env_upper
@@ -713,10 +722,6 @@ def inspect_email(folder: str, email_id: str) -> InspectResult:
             elif is_bs_literal and isinstance(payload, (bytes, bytearray)):
                 bodystructure_raw = bytes(payload)
             else:
-                # Inline BODYSTRUCTURE inside this envelope line
-                inline = _extract_inline_bodystructure(envelope)
-                if inline and not bodystructure_raw:
-                    bodystructure_raw = inline
                 # Payload here is likely the body of some other section;
                 # if we haven't seen a header literal yet, keep it as a
                 # fallback for the header parse attempt.

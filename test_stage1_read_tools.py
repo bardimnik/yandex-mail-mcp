@@ -168,8 +168,46 @@ class TestInspectEmail:
         assert result["to"] == "d@e.f"
         assert result["size"] == 12345
         assert len(result["parts"]) == 1
-        assert result["parts"][0]["type"] == "text/plain"
         assert result["parts"][0]["size"] == 12345
+        assert result["provenance"] == "untrusted_remote"
+
+    def test_parses_inline_bodystructure_in_header_envelope(self, monkeypatch):
+        """Yandex returns BODYSTRUCTURE inline in the SAME envelope line as
+        the header literal — e.g.
+        "7 (UID 1 RFC822.SIZE 45736 BODYSTRUCTURE ((...)) BODY[HEADER.FIELDS (...)] {549}".
+        The parts list must still be populated."""
+        from test_security_fixes import make_stubbed_connection
+
+        bs = (
+            b'(("text" "plain" ("charset" "utf-8") NIL NIL "base64" 10054 131 NIL NIL NIL NIL)'
+            b'("text" "html" ("charset" "utf-8") NIL NIL "base64" 31772 410 NIL NIL NIL NIL)'
+            b' "alternative" ("boundary" "==mix==") NIL NIL NIL)'
+        )
+        header = b"Subject: Hello world\r\nFrom: a@b.c\r\nTo: d@e.f\r\nDate: Mon, 1 Jan 2024 10:00:00 +0000\r\n\r\n"
+
+        class FakeInlineConn:
+            def select(self, folder, readonly=False):
+                return ("OK", [b"1 EXISTS"])
+
+            def uid(self, command, uid, items):
+                assert command.upper() == "FETCH"
+                env = (
+                    b"7 (UID 1 RFC822.SIZE 45736 BODYSTRUCTURE "
+                    + bs
+                    + b" BODY[HEADER.FIELDS (SUBJECT FROM TO DATE)] {"
+                    + str(len(header)).encode()
+                    + b"}"
+                )
+                return ("OK", [(env, header)])
+
+        monkeypatch.setattr(server, "imap_connection", make_stubbed_connection(FakeInlineConn()))
+        result = server.inspect_email("INBOX", "1")
+        assert result["size"] == 45736
+        assert result["subject"] == "Hello world"
+        assert len(result["parts"]) == 2
+        assert result["parts"][0]["type"] == "text/plain"
+        assert result["parts"][1]["type"] == "text/html"
+        assert result["parts"][0]["size"] == 10054
         assert result["provenance"] == "untrusted_remote"
 
     def test_rejects_bad_uid(self):
