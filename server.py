@@ -1319,13 +1319,34 @@ def build_imap_search_criteria(query: str) -> list[str]:
     """
     Parse user-friendly query into IMAP search criteria with proper quoting.
 
-    Handles: FROM, TO, CC, BCC, SUBJECT, BODY, TEXT
-    These keywords take one quoted value; all tokens up to the next keyword
-    belong to that value, so multi-word phrases like "SUBJECT важный отчет"
-    work (code review: previously only one token was quoted and the rest
-    leaked into the command as stray keys -> IMAP BAD).
+    Supported keywords:
+    - Quoted-string values (auto-quoted): FROM, TO, CC, BCC, SUBJECT, BODY, TEXT
+    - Atom/number/date values (never quoted): SINCE, BEFORE, ON, SENTSINCE,
+      SENTBEFORE, SENTON, LARGER, SMALLER, KEYWORD, UNKEYWORD, UID
+    - Dual-arg (field name + quoted value): HEADER <field> <value> — e.g.
+      HEADER List-Id "<announce.example>"
+    - Standalone (no args): ALL, UNSEEN, SEEN, ANSWERED, UNANSWERED, FLAGGED,
+      UNFLAGGED, DELETED, UNDELETED, DRAFT, UNDRAFT, NEW, OLD, RECENT
+    - Logical operators (pass-through): NOT <key>, OR <key1> <key2>, and
+      parenthesized groups
+
+    Values containing spaces must be wrapped in double quotes in the input:
+    `SUBJECT "hello world"`. Values that already contain quotes in the input
+    are normalized to a single pair of outer double quotes.
+
+    Tokenization is a naive split; quoted values with spaces are re-joined
+    into one value. (shlex was considered but breaks the existing
+    `SUBJECT he said "hi"` behavior — the quotes are stripped by the parser,
+    silently changing what gets searched for.)
     """
-    if not query or query.upper() == "ALL":
+    if not query or not query.strip() or query.strip().upper() == "ALL":
+        return ["ALL"]
+
+    if not query.strip():
+        return ["ALL"]
+
+    tokens = query.split()
+    if not tokens:
         return ["ALL"]
 
     # Keywords that take a following value; value consumption stops at any
@@ -1339,38 +1360,88 @@ def build_imap_search_criteria(query: str) -> list[str]:
         "UNDELETED", "UNDRAFT", "UNFLAGGED", "UNKEYWORD", "UNSEEN", "YOUNGER",
     }
     keywords_needing_quotes = {"FROM", "TO", "CC", "BCC", "SUBJECT", "BODY", "TEXT"}
+    # Keywords whose value is an atom/number/date and must NOT be quoted
+    # (RFC 3501 §6.4.4, LARGER/SMALLER, KEYWORD/UNKEYWORD flag atoms)
+    _ATOM_ARG_KEYWORDS = {
+        "SINCE", "BEFORE", "ON", "SENTSINCE", "SENTBEFORE", "SENTON",
+        "LARGER", "SMALLER", "KEYWORD", "UNKEYWORD", "UID",
+    }
+
+    def _validate_value(value: str):
+        if re.search(r"[\x00-\x1f\x7f]", value):
+            raise ValueError(f"Invalid character in search value: {value!r}")
+        if "{" in value or "}" in value:
+            # Reject IMAP literal-continuation syntax ({n}): it would be
+            # sent verbatim and stall the session awaiting a continuation.
+            raise ValueError(f"Invalid character in search value: {value!r}")
+
+    def _escape_quoted(value: str) -> str:
+        # Strip only a matched wrapping quote pair, then escape per IMAP
+        # quoted-string rules (a blanket strip() used to eat interior quotes)
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        return value.replace("\\", "\\\\").replace('"', '\\"')
 
     result = []
-    tokens = query.split()
     i = 0
 
     while i < len(tokens):
         token = tokens[i]
         upper_token = token.upper()
 
-        if upper_token in keywords_needing_quotes:
+        if upper_token == "HEADER":
+            # HEADER <field> <value>: field is an atom, value is quoted.
+            if i + 1 >= len(tokens):
+                raise ValueError("Missing value for HEADER keyword")
+            field = tokens[i + 1]
+            if re.search(r"[\x00-\x1f\x7f]", field) or any(c in '"\\()[]{}%*' for c in field):
+                raise ValueError(f"Invalid HEADER field name: {field!r}")
+            # Consume every token up to the next IMAP search key as one value
+            value_tokens = []
+            j = i + 2
+            while j < len(tokens) and tokens[j].upper() not in _SEARCH_KEYS:
+                value_tokens.append(tokens[j])
+                j += 1
+            if not value_tokens:
+                raise ValueError("Missing value for HEADER keyword")
+            value = " ".join(value_tokens)
+            _validate_value(value)
+            result.append("HEADER")
+            result.append(field)
+            result.append(f'"{_escape_quoted(value)}"')
+            i = j
+        elif upper_token in keywords_needing_quotes:
             # Consume every token up to the next IMAP search key as one value
             value_tokens = []
             j = i + 1
             while j < len(tokens) and tokens[j].upper() not in _SEARCH_KEYS:
-                if re.search(r"[\x00-\x1f\x7f]", tokens[j]):
-                    raise ValueError(f"Invalid character in search value: {tokens[j]!r}")
-                if "{" in tokens[j] or "}" in tokens[j]:
-                    # Reject IMAP literal-continuation syntax ({n}): it would be
-                    # sent verbatim and stall the session awaiting a continuation.
-                    raise ValueError(f"Invalid character in search value: {tokens[j]!r}")
                 value_tokens.append(tokens[j])
                 j += 1
             if not value_tokens:
                 raise ValueError(f"Missing value for search keyword: {upper_token}")
             value = " ".join(value_tokens)
-            # Strip only a matched wrapping quote pair, then escape per IMAP
-            # quoted-string rules (a blanket strip() used to eat interior quotes)
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
-                value = value[1:-1]
-            value = value.replace("\\", "\\\\").replace('"', '\\"')
+            _validate_value(value)
             result.append(upper_token)
-            result.append(f'"{value}"')
+            result.append(f'"{_escape_quoted(value)}"')
+            i = j
+        elif upper_token in _ATOM_ARG_KEYWORDS:
+            # Consume every token up to the next IMAP search key as one value
+            value_tokens = []
+            j = i + 1
+            while j < len(tokens) and tokens[j].upper() not in _SEARCH_KEYS:
+                value_tokens.append(tokens[j])
+                j += 1
+            if not value_tokens:
+                raise ValueError(f"Missing value for search keyword: {upper_token}")
+            atom = " ".join(value_tokens)
+            # Strip only a matched wrapping quote pair, then validate the atom
+            if len(atom) >= 2 and atom[0] == atom[-1] and atom[0] in ('"', "'"):
+                atom = atom[1:-1]
+            if re.search(r"\s", atom):
+                raise ValueError(f"Invalid value for search keyword: {upper_token}")
+            _validate_value(atom)
+            result.append(upper_token)
+            result.append(atom)
             i = j
         else:
             if re.search(r"[\x00-\x1f\x7f]", token):
@@ -1386,7 +1457,8 @@ def build_imap_search_criteria(query: str) -> list[str]:
 def search_emails(
     folder: str = "INBOX",
     query: str = "ALL",
-    limit: int = 20
+    limit: int = 20,
+    offset: int = 0
 ) -> list[EmailSummary]:
     """
     Search emails in a folder.
@@ -1402,6 +1474,7 @@ def search_emails(
             - "BEFORE 31-Dec-2024" - emails before date
             - Can combine: "UNSEEN FROM boss@company.com"
         limit: Maximum number of emails to return (default: 20)
+        offset: Number of newest-first results to skip, for pagination (default: 0)
 
     Returns list of email summaries with id (IMAP UID), subject, from, date.
     Each summary carries provenance: "untrusted_remote" — the content comes
@@ -1436,9 +1509,10 @@ def search_emails(
         if limit is None or limit < 1:
             limit = 20
         limit = min(limit, 500)
-        # Get most recent emails (last N)
-        ids = ids[-limit:] if len(ids) > limit else ids
-        ids = list(reversed(ids))  # Most recent first
+        offset = max(offset or 0, 0)
+        # Most recent first, then paginate
+        ids = list(reversed(ids))
+        ids = ids[offset:offset + limit]
 
         emails = []
         for msg_id in ids:
