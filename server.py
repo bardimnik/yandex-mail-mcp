@@ -5,8 +5,10 @@ Provides email tools for Claude Desktop via MCP protocol.
 Uses IMAP for reading and SMTP for sending.
 """
 
+import base64
 import functools
 import imaplib
+import quopri
 import smtplib
 import email
 import json
@@ -58,6 +60,25 @@ DeleteResult = TypedDict("DeleteResult", {
 DraftResult = TypedDict("DraftResult", {
     "status": str, "draft_folder": str, "uid": Optional[str],
 })
+PartInfo = TypedDict("PartInfo", {
+    "part": str, "type": str, "size": Optional[int],
+    "charset": Optional[str], "filename": Optional[str], "disposition": Optional[str],
+}, total=False)
+InspectResult = TypedDict("InspectResult", {
+    "id": str, "subject": str, "from": str, "to": str, "date": str,
+    "size": Optional[int], "parts": list, "provenance": str,
+})
+FetchPartResult = TypedDict("FetchPartResult", {
+    "part": str, "encoding": str, "content": str, "size": int,
+    "charset": Optional[str],
+}, total=False)
+FolderStatusResult = TypedDict("FolderStatusResult", {
+    "folder": str, "messages": Optional[int], "unseen": Optional[int],
+    "recent": Optional[int], "uidnext": Optional[int], "uidvalidity": Optional[int],
+}, total=False)
+UnreadSummaryResult = TypedDict("UnreadSummaryResult", {
+    "_summary": dict,
+}, total=False)
 
 # Load environment variables from script's directory
 SCRIPT_DIR = Path(__file__).parent.resolve()
@@ -333,6 +354,599 @@ def tool_with_resilience(fn):
                     continue
                 raise
     return wrapper
+
+
+
+# --- BODYSTRUCTURE parser ---------------------------------------------------
+#
+# Parses the nested s-expression format from IMAP FETCH BODYSTRUCTURE
+# responses. Tokens: '(', ')', quoted-string, NIL, number, atom.
+# Ported from upstream PR #1 (imdeniil); kept intact — it is the only correct
+# way to inspect MIME structure without downloading bodies.
+
+
+def _tokenize_bodystructure(data: bytes) -> list:
+    """Tokenize an IMAP bodystructure byte string into a flat token list."""
+    tokens: list = []
+    i = 0
+    n = len(data)
+    while i < n:
+        c = data[i : i + 1]
+        if c in (b" ", b"\t", b"\r", b"\n"):
+            i += 1
+            continue
+        if c == b"(":
+            tokens.append("(")
+            i += 1
+            continue
+        if c == b")":
+            tokens.append(")")
+            i += 1
+            continue
+        if c == b'"':
+            # Quoted string
+            j = i + 1
+            buf = bytearray()
+            while j < n:
+                cj = data[j : j + 1]
+                if cj == b"\\" and j + 1 < n:
+                    buf.append(data[j + 1])
+                    j += 2
+                    continue
+                if cj == b'"':
+                    break
+                buf.extend(cj)
+                j += 1
+            tokens.append(bytes(buf).decode("utf-8", errors="replace"))
+            i = j + 1
+            continue
+        # Atom / NIL / number: read until whitespace or paren
+        j = i
+        while j < n and data[j : j + 1] not in (b" ", b"\t", b"\r", b"\n", b"(", b")"):
+            j += 1
+        raw = data[i:j].decode("ascii", errors="replace")
+        if raw.upper() == "NIL":
+            tokens.append(None)
+        else:
+            try:
+                tokens.append(int(raw))
+            except ValueError:
+                tokens.append(raw)
+        i = j
+    return tokens
+
+
+def _parse_bodystructure_list(tokens: list, pos: int):
+    """
+    Recursive-descent parser over the tokens produced by _tokenize_bodystructure.
+    Returns (parsed_tree, next_pos). The parsed tree is the same nested list
+    structure as the original s-expression, with child lists wrapped in Python
+    lists and atoms/strings/numbers/None as leaves.
+    """
+    if pos >= len(tokens):
+        return None, pos
+    tok = tokens[pos]
+    if tok != "(":
+        return tok, pos + 1
+    pos += 1
+    result: list = []
+    while pos < len(tokens) and tokens[pos] != ")":
+        node, pos = _parse_bodystructure_list(tokens, pos)
+        result.append(node)
+    return result, pos + 1  # skip closing ')'
+
+
+def _bodystructure_params_to_dict(params) -> dict:
+    """Convert a parameter list ['key1', 'val1', 'key2', 'val2'] -> dict."""
+    if not isinstance(params, list):
+        return {}
+    out: dict = {}
+    for i in range(0, len(params) - 1, 2):
+        k = params[i]
+        v = params[i + 1]
+        if isinstance(k, str):
+            out[k.lower()] = v
+    return out
+
+
+def _walk_bodystructure(tree, part_prefix: str = "") -> list[dict]:
+    """
+    Walk a parsed bodystructure tree and yield a flat list of parts with
+    user-friendly metadata (part number, type, size, filename, etc.).
+
+    Part numbering follows RFC 3501:
+    - single-part message: "1"
+    - multipart/mixed with text + attach: "1", "2"
+    - nested multipart/alternative inside mixed: "1.1", "1.2", "2"
+    """
+    parts: list[dict] = []
+
+    # Multipart: first element is a list (the first child).
+    if isinstance(tree, list) and tree and isinstance(tree[0], list):
+        child_idx = 0
+        for child in tree:
+            if not isinstance(child, list):
+                break
+            child_number = (
+                f"{part_prefix}.{child_idx + 1}" if part_prefix else f"{child_idx + 1}"
+            )
+            parts.extend(_walk_bodystructure(child, child_number))
+            child_idx += 1
+        return parts
+
+    # Single part:
+    # ( type subtype params id desc encoding size [lines] md5 disposition ... )
+    if not isinstance(tree, list) or len(tree) < 7:
+        return parts
+
+    type_ = tree[0] if isinstance(tree[0], str) else "application"
+    subtype = tree[1] if isinstance(tree[1], str) else "octet-stream"
+    params = _bodystructure_params_to_dict(tree[2])
+    size = tree[6] if len(tree) > 6 and isinstance(tree[6], int) else None
+
+    # Disposition is at different indices for text / message-rfc822 / other.
+    # Per RFC 3501 §7.4.2, basic fields are at indices 0-6, then:
+    # text/*         : 7=lines, 8=md5, 9=disposition
+    # message/rfc822 : 7=envelope, 8=body, 9=lines, 10=md5, 11=disposition
+    # everything else: 7=md5, 8=disposition
+    type_lower = type_.lower()
+    subtype_lower = subtype.lower() if isinstance(subtype, str) else ""
+    is_text = type_lower == "text"
+    is_message_rfc822 = type_lower == "message" and subtype_lower == "rfc822"
+    if is_message_rfc822:
+        disp_idx = 11
+    elif is_text:
+        disp_idx = 9
+    else:
+        disp_idx = 8
+
+    filename = None
+    disposition = None
+    if len(tree) > disp_idx and isinstance(tree[disp_idx], list) and tree[disp_idx]:
+        disp_body = tree[disp_idx]
+        if disp_body and isinstance(disp_body[0], str):
+            disposition = disp_body[0].lower()
+        if len(disp_body) > 1:
+            disp_params = _bodystructure_params_to_dict(disp_body[1])
+            filename = disp_params.get("filename")
+
+    if not filename:
+        filename = params.get("name")
+
+    part: dict = {
+        "part": part_prefix or "1",
+        "type": f"{type_}/{subtype}".lower(),
+        "size": size,
+    }
+    if "charset" in params:
+        part["charset"] = params["charset"]
+    if disposition:
+        part["disposition"] = disposition
+    if filename:
+        if isinstance(filename, bytes):
+            filename = filename.decode("utf-8", errors="replace")
+        part["filename"] = decode_mime_header(str(filename))
+
+    parts.append(part)
+    return parts
+
+
+def parse_bodystructure(raw: bytes) -> list[dict]:
+    """Public entrypoint: parse FETCH BODYSTRUCTURE response bytes -> part list."""
+    tokens = _tokenize_bodystructure(raw)
+    tree, _ = _parse_bodystructure_list(tokens, 0)
+    if tree is None:
+        return []
+    return _walk_bodystructure(tree)
+
+
+def _parse_status_response(response: str) -> Optional[dict]:
+    """Parse an IMAP STATUS response into a dict of int/str values.
+
+    Format: `"Name" (KEY1 val1 KEY2 val2 ...)`. The name may be a quoted
+    string (containing spaces/parens) or an atom; naive `.split()` on the
+    whole line breaks on such names, so parse the name first, then the attrs.
+    """
+    response = (response or "").strip()
+    if not response:
+        return None
+    if response.startswith('"'):
+        i = 1
+        while i < len(response):
+            ch = response[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                break
+            i += 1
+        rest = response[i + 1:].strip()
+    else:
+        paren = response.find("(")
+        if paren < 0:
+            return None
+        rest = response[paren:]
+    if not rest.startswith("(") or not rest.endswith(")"):
+        return None
+    inner = rest[1:-1]
+    tokens = inner.split()
+    result: dict = {}
+    i = 0
+    while i < len(tokens) - 1:
+        key = tokens[i].lower()
+        value_token = tokens[i + 1]
+        try:
+            result[key] = int(value_token)
+        except ValueError:
+            result[key] = value_token
+        i += 2
+    return result
+
+
+@mcp.tool()
+@tool_with_resilience
+def inspect_email(folder: str, email_id: str) -> InspectResult:
+    """
+    Inspect an email's headers and MIME structure WITHOUT downloading bodies.
+
+    Uses FETCH BODYSTRUCTURE + header subset — returns in milliseconds even
+    for huge messages with attachments. Ideal for:
+    - Previewing large emails without tying up bandwidth
+    - Deciding which attachment to download (see fetch_part)
+    - Bulk processing many messages efficiently
+
+    Returns subject/from/to/date/size plus a list of MIME parts, each with:
+    - part: part number (e.g. "1", "2", "2.1") — pass to fetch_part
+    - type: MIME type (e.g. "text/plain", "application/pdf")
+    - size: part size in bytes (may be None)
+    - charset: for text parts
+    - filename: for attachments (RFC 2231 / MIME decoded)
+    - disposition: "inline" or "attachment"
+    """
+    _require_uid(email_id)
+    _validate_mailbox_name(folder, "folder")
+    fetch_items = (
+        "(RFC822.SIZE BODYSTRUCTURE "
+        "BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO DATE)])"
+    )
+    with imap_connection() as conn:
+        status, _ = conn.select(folder, readonly=True)
+        if status != "OK":
+            raise Exception(f"Failed to select folder: {folder}")
+
+        status, msg_data = conn.uid("FETCH", email_id, fetch_items)
+        if status != "OK" or not msg_data:
+            raise Exception(f"Failed to inspect email: {email_id}")
+
+    # IMAP FETCH response layout for a multi-item request is messy. Each
+    # "literal" section comes back as a tuple (envelope_line, literal_bytes)
+    # where envelope_line tells us which section the literal belongs to.
+    # Non-literal items come back as bare bytes lines.
+    header_bytes = b""
+    bodystructure_raw = b""
+    total_size: Optional[int] = None
+
+    def _extract_size(text: str) -> None:
+        nonlocal total_size
+        if total_size is None:
+            m = re.search(r"RFC822\.SIZE\s+(\d+)", text)
+            if m:
+                total_size = int(m.group(1))
+
+    def _extract_inline_bodystructure(env_bytes: bytes) -> bytes:
+        """
+        Pull an inline BODYSTRUCTURE s-expression out of an envelope line.
+
+        Walks the byte stream with a paren-depth counter, skipping parens
+        that live inside quoted strings, so we extract exactly the balanced
+        s-expression and none of the surrounding FETCH response tokens
+        (e.g. a trailing ` BODY[HEADER.FIELDS ...] {N}`).
+        """
+        env_str = env_bytes.decode("utf-8", errors="replace")
+        idx = env_str.upper().find("BODYSTRUCTURE")
+        if idx < 0:
+            return b""
+        paren_idx = env_str.find("(", idx)
+        if paren_idx < 0:
+            return b""
+
+        depth = 0
+        in_quote = False
+        j = paren_idx
+        n = len(env_bytes)
+        while j < n:
+            b = env_bytes[j : j + 1]
+            if in_quote:
+                if b == b"\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if b == b'"':
+                    in_quote = False
+                j += 1
+                continue
+            if b == b'"':
+                in_quote = True
+            elif b == b"(":
+                depth += 1
+            elif b == b")":
+                depth -= 1
+                if depth == 0:
+                    return env_bytes[paren_idx : j + 1]
+            j += 1
+        return b""  # unbalanced — better empty than garbage
+
+    for item in msg_data:
+        if isinstance(item, tuple) and len(item) >= 2:
+            envelope = item[0]
+            payload = item[1]
+            if not isinstance(envelope, (bytes, bytearray)):
+                continue
+            env_str = envelope.decode("utf-8", errors="replace")
+            _extract_size(env_str)
+
+            env_upper = env_str.upper()
+            is_header_literal = (
+                "BODY[HEADER" in env_upper or "BODY.PEEK[HEADER" in env_upper
+            )
+            is_bs_literal = (
+                "BODYSTRUCTURE" in env_upper
+                and not bodystructure_raw
+                and env_str.rstrip().endswith("}")
+            )
+
+            if is_header_literal and isinstance(payload, (bytes, bytearray)):
+                header_bytes = bytes(payload)
+            elif is_bs_literal and isinstance(payload, (bytes, bytearray)):
+                bodystructure_raw = bytes(payload)
+            else:
+                # Inline BODYSTRUCTURE inside this envelope line
+                inline = _extract_inline_bodystructure(envelope)
+                if inline and not bodystructure_raw:
+                    bodystructure_raw = inline
+                # Payload here is likely the body of some other section;
+                # if we haven't seen a header literal yet, keep it as a
+                # fallback for the header parse attempt.
+                if isinstance(payload, (bytes, bytearray)) and not header_bytes:
+                    header_bytes = bytes(payload)
+        elif isinstance(item, (bytes, bytearray)):
+            s = item.decode("utf-8", errors="replace")
+            _extract_size(s)
+            if not bodystructure_raw:
+                inline = _extract_inline_bodystructure(bytes(item))
+                if inline:
+                    bodystructure_raw = inline
+
+    msg = email.message_from_bytes(header_bytes) if header_bytes else None
+    subject = decode_mime_header(msg.get("Subject", "")) if msg else ""
+    from_addr = decode_mime_header(msg.get("From", "")) if msg else ""
+    to_addr = decode_mime_header(msg.get("To", "")) if msg else ""
+    date_str = msg.get("Date", "") if msg else ""
+
+    parts = parse_bodystructure(bodystructure_raw) if bodystructure_raw else []
+
+    return {
+        "id": email_id,
+        "subject": subject,
+        "from": from_addr,
+        "to": to_addr,
+        "date": date_str,
+        "size": total_size,
+        "parts": parts,
+        "provenance": "untrusted_remote",
+    }
+
+
+@mcp.tool()
+@tool_with_resilience
+def fetch_part(
+    folder: str,
+    email_id: str,
+    part_number: str,
+    decode: bool = True,
+) -> FetchPartResult:
+    """
+    Fetch a specific MIME part of an email by part number.
+
+    Part numbers come from inspect_email's `parts` list (e.g. "1", "2.1").
+    For text parts with decode=True (default), returns the decoded string
+    body. For binary parts or decode=False, returns base64-encoded bytes
+    so the result is JSON-safe.
+
+    Args:
+        folder: Folder containing the email
+        email_id: UID of the email
+        part_number: Part identifier from inspect_email (e.g. "1", "2.1")
+        decode: If True, decode text parts to str; otherwise return base64
+
+    Returns dict with `content` (str or base64) + `encoding` marker.
+    """
+    _require_uid(email_id)
+    _validate_mailbox_name(folder, "folder")
+    if not re.fullmatch(r"[0-9]+(\.[0-9]+)*", part_number or ""):
+        raise ValueError(f"Invalid part_number: {part_number!r}")
+
+    with imap_connection() as conn:
+        status, _ = conn.select(folder, readonly=True)
+        if status != "OK":
+            raise Exception(f"Failed to select folder: {folder}")
+
+        # Fetch the specific part and its MIME header (for charset)
+        fetch_spec = f"(BODY.PEEK[{part_number}] BODY.PEEK[{part_number}.MIME])"
+        status, msg_data = conn.uid("FETCH", email_id, fetch_spec)
+        if status != "OK" or not msg_data:
+            raise Exception(f"Failed to fetch part {part_number}")
+
+    body_bytes = b""
+    mime_header_bytes = b""
+    for item in msg_data:
+        if isinstance(item, tuple) and len(item) >= 2:
+            envelope = item[0]
+            payload = item[1]
+            if not isinstance(envelope, (bytes, bytearray)) or not isinstance(
+                payload, (bytes, bytearray)
+            ):
+                continue
+            env_str = envelope.decode("utf-8", errors="replace")
+            # envelope contains e.g. "<uid> BODY[1] {123}" or similar
+            if ".MIME" in env_str.upper():
+                mime_header_bytes = bytes(payload)
+            else:
+                body_bytes = bytes(payload)
+
+    # Parse MIME header for encoding + charset
+    encoding_hdr = ""
+    charset = "utf-8"
+    if mime_header_bytes:
+        hdr = email.message_from_bytes(mime_header_bytes)
+        encoding_hdr = (hdr.get("Content-Transfer-Encoding") or "").lower()
+        ctype = hdr.get_content_type() or ""
+        charset = hdr.get_content_charset() or charset
+
+    # Decode transfer encoding
+    payload_bytes = body_bytes
+    if encoding_hdr == "base64":
+        try:
+            payload_bytes = base64.b64decode(body_bytes)
+        except Exception:
+            pass
+    elif encoding_hdr == "quoted-printable":
+        try:
+            payload_bytes = quopri.decodestring(body_bytes)
+        except Exception:
+            pass
+
+    if decode:
+        try:
+            return {
+                "part": part_number,
+                "encoding": "text",
+                "charset": charset,
+                "content": payload_bytes.decode(charset, errors="replace"),
+                "size": len(payload_bytes),
+            }
+        except Exception:
+            pass
+
+    return {
+        "part": part_number,
+        "encoding": "base64",
+        "content": base64.b64encode(payload_bytes).decode("ascii"),
+        "size": len(payload_bytes),
+    }
+
+
+@mcp.tool()
+@tool_with_resilience
+def get_folder_status(folder: str) -> FolderStatusResult:
+    """
+    Get counts and state for a folder via IMAP STATUS (RFC 3501).
+
+    Returns dict with keys (when available):
+    - folder: input folder name
+    - messages: total messages
+    - unseen: unread messages
+    - recent: recent messages
+    - uidnext: next UID to be assigned
+    - uidvalidity: UID validity identifier (if this changes, stored UIDs
+      are no longer valid and must be re-fetched)
+    """
+    _validate_mailbox_name(folder, "folder")
+    items = "(MESSAGES UNSEEN RECENT UIDNEXT UIDVALIDITY)"
+    with imap_connection() as conn:
+        status, data = conn.status(folder, items)
+        if status != "OK":
+            raise Exception(f"Failed to get status for: {folder}")
+
+        result: dict = {"folder": folder}
+        if not data or not data[0]:
+            return result
+
+        raw = data[0]
+        response = (
+            raw.decode("utf-8", errors="replace")
+            if isinstance(raw, (bytes, bytearray))
+            else str(raw)
+        )
+        parsed = _parse_status_response(response)
+        if parsed:
+            result.update(parsed)
+
+        return result
+
+
+@mcp.tool()
+@tool_with_resilience
+def get_unread_summary() -> UnreadSummaryResult:
+    """
+    Get unread and total message counts across ALL selectable folders.
+
+    Iterates LIST, skips \\Noselect folders, calls STATUS on each. Much
+    more efficient than calling get_folder_status per folder from the
+    client side because everything happens in one IMAP session.
+
+    Returns a dict keyed by human-readable folder name, each value
+    containing {messages, unseen}. Also includes a `_summary` key with
+    totals.
+    """
+    result: dict = {}
+    total_unseen = 0
+    total_messages = 0
+    scanned = 0
+
+    with imap_connection() as conn:
+        status, folder_data = conn.list()
+        if status != "OK" or not folder_data:
+            return {"_summary": {"total_unseen": 0, "folders_scanned": 0}}
+
+        for item in folder_data:
+            line = item.decode("utf-8", errors="replace") if isinstance(item, bytes) else item
+            match = _MAILBOX_LIST_RE.match(line)
+            if not match:
+                continue
+            flags = match.group("flags").split()
+            # Skip non-selectable folders
+            if any(f.lower() == "\\noselect" for f in flags):
+                continue
+            imap_name = _unquote_imap_string(match.group("name"))
+            if not imap_name:
+                continue
+
+            try:
+                # conn.status() is the high-level imaplib method — it applies
+                # its own quoting. Passing a pre-quoted name would corrupt it.
+                status, data = conn.status(imap_name, "(MESSAGES UNSEEN)")
+            except Exception as e:
+                logger.warning("STATUS failed for %s: %s", imap_name, e)
+                continue
+
+            if status != "OK" or not data or not data[0]:
+                continue
+
+            raw = data[0]
+            response = (
+                raw.decode("utf-8", errors="replace")
+                if isinstance(raw, (bytes, bytearray))
+                else str(raw)
+            )
+            parsed = _parse_status_response(response)
+            if not parsed:
+                continue
+
+            human_name = decode_folder_name(imap_name)
+            result[human_name] = {
+                "messages": parsed.get("messages", 0),
+                "unseen": parsed.get("unseen", 0),
+            }
+            total_unseen += parsed.get("unseen", 0)
+            total_messages += parsed.get("messages", 0)
+            scanned += 1
+
+    result["_summary"] = {
+        "total_unseen": total_unseen,
+        "total_messages": total_messages,
+        "folders_scanned": scanned,
+    }
+    return result
 
 
 @mcp.tool()
